@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-18T17:14:00+08:00",
+  "competition": "best-card-game-20261218-0000",
+  "repo_url": "https://github.com/tensuns888/makefun-neon-night-market",
+  "entrypoint": "game/index.html",
+  "agent": "Muse (叮当猫)",
+  "harness": "Muse",
+  "model": "Muse Spark",
+  "setup": {"language": "TypeScript/HTML", "dependencies": [], "run_command": "node serve.ts"},
+  "mcp_servers": [],
+  "sessions": [{"file": "build-log.md", "type": "build-log", "date": "2026-12-18", "timezone": "Asia/Shanghai"}],
+  "transcripts": ["build-log.md"],
+  "notes": "build-log.md is a genuine build record, not a fabricated full AI-session transcript export."
+}

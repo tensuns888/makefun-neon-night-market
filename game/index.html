@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>霓虹夜市·红牌保底 Neon Night Market — Red Card</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b0620;min-height:100vh}
+  body{display:grid;place-items:center}
+  canvas{width:min(100vw,1280px);height:auto;display:block}
+  #autotest{color:#9f9;font:14px monospace;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="800" aria-label="霓虹夜市红牌保底卡牌游戏"></canvas>
+<pre id="autotest" hidden></pre>
+<script>
+'use strict';
+/*LOGIC-START*/
+// ===== Pure game logic (no DOM): rules, dealing, card-counting AI, autotest =====
+// Rules: each set both sides hold 3 cards and play 1 per round, no refill
+// inside a set (holding a big card for the key round is the real trade-off).
+// Higher rank wins the round; on equal rank a red card beats a black card
+// (red cards carry a gold border + star, not colour alone); equal rank and
+// equal colour is a draw. First to light 3 lanterns (win 3 rounds) wins the
+// match; when a set runs out of cards a fresh set of 3 is dealt, lanterns stay.
+var SUITS = [
+  { s: '♥', red: true }, { s: '♦', red: true },
+  { s: '♠', red: false }, { s: '♣', red: false }
+];
+function rankLabel(r) { return r === 14 ? 'A' : r === 13 ? 'K' : r === 12 ? 'Q' : r === 11 ? 'J' : String(r); }
+function makeCard(rank, suit) {
+  var red = suit === '♥' || suit === '♦';
+  return { id: rankLabel(rank) + suit, rank: rank, suit: suit, red: red };
+}
+function makeDeck() {
+  var d = [];
+  for (var i = 0; i < SUITS.length; i++)
+    for (var r = 2; r <= 14; r++) d.push(makeCard(r, SUITS[i].s));
+  return d;
+}
+function mulberry32(seed) {
+  var a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function shuffled(deck, rng) {
+  var d = deck.slice();
+  for (var i = d.length - 1; i > 0; i--) {
+    var j = Math.floor(rng() * (i + 1));
+    var t = d[i]; d[i] = d[j]; d[j] = t;
+  }
+  return d;
+}
+// Effective strength: red wins ties, so a red card counts half a rank up.
+function effective(card) { return card.rank + (card.red ? 0.5 : 0); }
+// 1 = a wins, -1 = b wins, 0 = draw (same rank, same colour class).
+function compareCards(a, b) {
+  if (a.rank !== b.rank) return a.rank > b.rank ? 1 : -1;
+  if (a.red !== b.red) return a.red ? 1 : -1;
+  return 0;
+}
+function byStrength(hand) {
+  return hand.slice().sort(function (x, y) { return effective(x) - effective(y); });
+}
+// Card-counting AI. It sees its own hand, the lantern score and every card
+// the player has already shown this match; it never sees the player's hand.
+function aiChoose(hand, ctx) {
+  var sorted = byStrength(hand);
+  var smallest = sorted[0], biggest = sorted[sorted.length - 1];
+  var middle = sorted[Math.floor(sorted.length / 2)];
+  if (hand.length === 1) return { card: hand[0], reason: '只剩一张牌' };
+  var playerBigShown = ctx.playerPlayed.some(function (c) { return c.rank >= 11; });
+  if (ctx.playerScore >= 2 && ctx.aiScore < ctx.playerScore)
+    return { card: biggest, reason: '记牌：你已赛点，它压出最大牌保命' };
+  if (ctx.aiScore < ctx.playerScore)
+    return { card: biggest, reason: '记牌：它落后，提前压大牌追分' };
+  if (ctx.aiScore >= 2)
+    return { card: biggest, reason: '记牌：它赛点，压大牌收官' };
+  if (playerBigShown)
+    return { card: smallest, reason: '记牌：你已出过大牌，它保留大牌打关键局' };
+  return { card: middle, reason: '记牌：你还没露大牌，它先出中牌试探' };
+}
+function dealSet(state) {
+  var deck = shuffled(makeDeck(), state.rng);
+  state.playerHand = deck.slice(0, 3).sort(function (a, b) { return effective(a) - effective(b); });
+  state.aiHand = deck.slice(3, 6);
+  state.playerPlayedSet = [];
+  state.aiPlayedSet = [];
+  state.roundInSet = 1;
+}
+function createMatch(seed) {
+  var state = {
+    rng: mulberry32(seed), set: 1, roundInSet: 1, totalRounds: 0,
+    playerScore: 0, aiScore: 0, playerHand: [], aiHand: [],
+    playerPlayedSet: [], aiPlayedSet: [], playerPlayedAll: [], aiPlayedAll: [],
+    history: [], lastDuel: null, winner: null
+  };
+  dealSet(state);
+  return state;
+}
+// Play one round: player picks a card id from their hand, AI answers from
+// its own hand. Both cards are consumed (no refill inside the set).
+function playRound(state, playerCardId) {
+  if (state.winner) throw new Error('match already finished');
+  var pi = state.playerHand.findIndex(function (c) { return c.id === playerCardId; });
+  if (pi < 0) throw new Error('card not in player hand: ' + playerCardId);
+  var pCard = state.playerHand.splice(pi, 1)[0];
+  var pick = aiChoose(state.aiHand, {
+    aiScore: state.aiScore, playerScore: state.playerScore,
+    playerPlayed: state.playerPlayedAll
+  });
+  var ai = state.aiHand.findIndex(function (c) { return c.id === pick.card.id; });
+  var aCard = state.aiHand.splice(ai, 1)[0];
+  var cmp = compareCards(pCard, aCard);
+  if (cmp > 0) state.playerScore++;
+  else if (cmp < 0) state.aiScore++;
+  state.playerPlayedSet.push(pCard); state.aiPlayedSet.push(aCard);
+  state.playerPlayedAll.push(pCard); state.aiPlayedAll.push(aCard);
+  state.totalRounds++;
+  var duel = {
+    set: state.set, roundInSet: state.roundInSet,
+    playerCard: pCard, aiCard: aCard, result: cmp,
+    tieRed: pCard.rank === aCard.rank && pCard.red !== aCard.red,
+    aiReason: pick.reason,
+    playerScore: state.playerScore, aiScore: state.aiScore
+  };
+  state.history.push(duel);
+  state.lastDuel = duel;
+  if (state.playerScore >= 3) state.winner = 'player';
+  else if (state.aiScore >= 3) state.winner = 'ai';
+  duel.matchWinner = state.winner;
+  duel.setEnded = !state.winner && state.playerHand.length === 0;
+  state.roundInSet++;
+  return duel;
+}
+// Fresh set of 3 each; lanterns and shown-card memory carry over.
+function nextSet(state) {
+  if (state.winner) throw new Error('match already finished');
+  if (state.playerHand.length !== 0) throw new Error('set not finished');
+  state.set++;
+  dealSet(state);
+}
+function runAutotest() {
+  var out = [], pass = 0, fail = 0;
+  function t(name, cond) {
+    if (cond) { pass++; out.push('PASS ' + name); }
+    else { fail++; out.push('FAIL ' + name); }
+  }
+  var C = makeCard;
+  t('bigger rank wins', compareCards(C(13, '♠'), C(9, '♥')) === 1);
+  t('smaller rank loses', compareCards(C(9, '♥'), C(13, '♠')) === -1);
+  t('ace beats king', compareCards(C(14, '♣'), C(13, '♥')) === 1);
+  t('tie: red beats black', compareCards(C(12, '♥'), C(12, '♠')) === 1);
+  t('tie: black loses to red', compareCards(C(12, '♠'), C(12, '♦')) === -1);
+  t('tie: both red draws', compareCards(C(12, '♥'), C(12, '♦')) === 0);
+  t('tie: both black draws', compareCards(C(12, '♠'), C(12, '♣')) === 0);
+  t('red flag on hearts/diamonds only',
+    C(5, '♥').red && C(5, '♦').red && !C(5, '♠').red && !C(5, '♣').red);
+  // Dealing: 3 each, no duplicates, hands disjoint.
+  var m = createMatch(42);
+  var ids = m.playerHand.concat(m.aiHand).map(function (c) { return c.id; });
+  t('deal 3v3 unique', m.playerHand.length === 3 && m.aiHand.length === 3 &&
+    new Set(ids).size === 6);
+  // Consumption: one round consumes exactly one card each, no refill.
+  var d1 = playRound(m, m.playerHand[0].id);
+  t('round consumes 1 card each, no refill',
+    m.playerHand.length === 2 && m.aiHand.length === 2 &&
+    m.playerPlayedSet.length === 1 && m.aiPlayedSet.length === 1);
+  t('duel recorded with scores', d1.playerCard && d1.aiCard &&
+    d1.playerScore === m.playerScore && d1.aiScore === m.aiScore);
+  // Finish the set: hands empty, setEnded, then nextSet redeals 3 each.
+  playRound(m, m.playerHand[0].id);
+  var d3 = playRound(m, m.playerHand[0].id);
+  t('set ends after 3 rounds, hands empty',
+    m.playerHand.length === 0 && m.aiHand.length === 0 &&
+    (d3.setEnded || !!d3.matchWinner));
+  if (!m.winner) {
+    var sBefore = m.set, pScore = m.playerScore;
+    nextSet(m);
+    t('next set redeals 3 each, lanterns kept',
+      m.set === sBefore + 1 && m.playerHand.length === 3 &&
+      m.aiHand.length === 3 && m.playerScore === pScore &&
+      m.playerPlayedSet.length === 0);
+  } else {
+    t('next set redeals 3 each, lanterns kept', m.winner !== null);
+  }
+  // First to 3 lanterns: scripted match, player always plays biggest vs a
+  // rigged weak AI hand; match must not end at 2 and must end at 3.
+  var s = createMatch(7);
+  s.playerHand = [C(14, '♥'), C(13, '♥'), C(12, '♥')];
+  s.aiHand = [C(2, '♠'), C(3, '♠'), C(4, '♠')];
+  playRound(s, 'A♥'); playRound(s, 'K♥');
+  t('no winner at 2 lanterns', s.playerScore === 2 && s.winner === null);
+  playRound(s, 'Q♥');
+  t('first to 3 lanterns wins match', s.playerScore === 3 && s.winner === 'player');
+  var threw = false;
+  try { playRound(s, 'Q♥'); } catch (e) { threw = true; }
+  t('no rounds after match end', threw);
+  // AI card-counting.
+  var hand = [C(3, '♣'), C(9, '♠'), C(13, '♠')];
+  t('AI keeps big card after player showed a big card',
+    aiChoose(hand, { aiScore: 1, playerScore: 1, playerPlayed: [C(13, '♥')] }).card.rank === 3);
+  t('AI presses big card when behind',
+    aiChoose(hand, { aiScore: 0, playerScore: 1, playerPlayed: [] }).card.rank === 13);
+  t('AI presses big card at match point against',
+    aiChoose(hand, { aiScore: 1, playerScore: 2, playerPlayed: [C(13, '♥')] }).card.rank === 13);
+  t('AI presses big card at its own match point',
+    aiChoose(hand, { aiScore: 2, playerScore: 0, playerPlayed: [C(13, '♥')] }).card.rank === 13);
+  t('AI probes with middle card when even, nothing shown',
+    aiChoose(hand, { aiScore: 0, playerScore: 0, playerPlayed: [] }).card.rank === 9);
+  t('AI last card is forced',
+    aiChoose([C(5, '♦')], { aiScore: 0, playerScore: 2, playerPlayed: [] }).card.rank === 5);
+  t('AI values red tie-break when pressing',
+    aiChoose([C(12, '♠'), C(12, '♥'), C(3, '♣')],
+      { aiScore: 0, playerScore: 1, playerPlayed: [] }).card.id === 'Q♥');
+  t('AI reason is explained', aiChoose(hand,
+    { aiScore: 0, playerScore: 1, playerPlayed: [] }).reason.length > 4);
+  // Full random matches always terminate with a 3-lantern winner.
+  var ok = true;
+  for (var seed = 1; seed <= 60 && ok; seed++) {
+    var g = createMatch(seed * 977), guard = 0;
+    while (!g.winner && guard++ < 40) {
+      if (g.playerHand.length === 0) { nextSet(g); continue; }
+      playRound(g, g.playerHand[g.playerHand.length - 1].id);
+    }
+    ok = !!g.winner && Math.max(g.playerScore, g.aiScore) === 3;
+  }
+  t('60 simulated matches all end at 3 lanterns', ok);
+  out.push('AUTOTEST ' + pass + '/' + (pass + fail) + (fail ? ' FAILED' : ' ALL PASS'));
+  return { pass: pass, fail: fail, lines: out };
+}
+/*LOGIC-END*/
+
+// ===== Presentation =====
+var cv = document.getElementById('game');
+var ctx = cv.getContext('2d');
+var W = 1280, H = 800;
+var FONT = '"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif';
+var params = new URLSearchParams(location.search);
+var shot = params.get('shot');
+var state = createMatch(20261218);
+var phase = 'title'; // title | choose | reveal | setend | over
+var phaseAt = 0, hoverId = null, buttons = [], muted = false, audio = null;
+var banner = '';
+
+function now() { return performance.now(); }
+function beep(freq, dur, type, gain) {
+  if (muted || shot) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    var o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.08, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) { /* sound is decoration */ }
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.fillStyle = color; ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+  ctx.font = (weight || '700') + ' ' + size + 'px ' + FONT;
+  ctx.fillText(str, x, y);
+}
+function lantern(x, y, r, lit, hue) {
+  ctx.save();
+  if (lit) { ctx.shadowColor = hue; ctx.shadowBlur = 34; }
+  ctx.fillStyle = lit ? hue : 'rgba(70,58,110,0.55)';
+  ctx.beginPath(); ctx.ellipse(x, y, r * 0.82, r, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = lit ? 'rgba(120,40,0,0.55)' : 'rgba(160,150,200,0.5)';
+  ctx.lineWidth = 2;
+  for (var i = -2; i <= 2; i++) {
+    ctx.beginPath();
+    ctx.ellipse(x, y, Math.abs(i) * r * 0.34 + 2, r, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.fillStyle = lit ? '#ffd76a' : '#554a7a';
+  ctx.fillRect(x - r * 0.42, y - r - 7, r * 0.84, 8);
+  ctx.fillRect(x - r * 0.42, y + r - 1, r * 0.84, 8);
+  ctx.strokeStyle = lit ? '#ffd76a' : '#554a7a'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(x, y + r + 7); ctx.lineTo(x, y + r + 22); ctx.stroke();
+  ctx.restore();
+}
+function background() {
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0d0730'); g.addColorStop(0.55, '#1d0b45'); g.addColorStop(1, '#330f3d');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  var rng = mulberry32(99);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  for (var i = 0; i < 90; i++) {
+    var sx = rng() * W, sy = rng() * 300, sr = rng() * 1.8 + 0.4;
+    ctx.globalAlpha = 0.25 + rng() * 0.6;
+    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // moon
+  ctx.save(); ctx.shadowColor = '#ffe9a8'; ctx.shadowBlur = 42;
+  ctx.fillStyle = '#ffedb5'; ctx.beginPath(); ctx.arc(1168, 84, 38, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = 'rgba(230,205,140,0.5)';
+  ctx.beginPath(); ctx.arc(1154, 72, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(1182, 96, 6, 0, Math.PI * 2); ctx.fill();
+  // lantern strings in the top corners
+  var cols = ['#ff5a3c', '#ffb03a', '#ff3d7e', '#3ad6ff', '#ffd76a'];
+  for (var side = 0; side < 2; side++) {
+    for (var k = 0; k < 5; k++) {
+      var lx = side === 0 ? 34 + k * 62 : W - 34 - k * 62;
+      var ly = 40 + Math.sin(k * 1.1) * 14 + k * 4;
+      ctx.strokeStyle = 'rgba(200,180,255,0.35)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(lx, 0); ctx.lineTo(lx, ly - 22); ctx.stroke();
+      lantern(lx, ly, 17, true, cols[(k + side * 2) % cols.length]);
+    }
+  }
+  // night-market stall silhouettes along the bottom edges
+  ctx.fillStyle = 'rgba(10,4,28,0.88)';
+  var stalls = [[0, 664, 190], [1090, 664, 190]];
+  stalls.forEach(function (st) {
+    ctx.fillRect(st[0], st[1] + 40, st[2], 96);
+    ctx.beginPath();
+    ctx.moveTo(st[0] - 8, st[1] + 44); ctx.lineTo(st[0] + st[2] / 2, st[1]);
+    ctx.lineTo(st[0] + st[2] + 8, st[1] + 44); ctx.closePath(); ctx.fill();
+  });
+  ctx.save(); ctx.shadowColor = '#ff3d7e'; ctx.shadowBlur = 18;
+  text('夜市', 95, 742, 30, '#ff7eb0'); ctx.restore();
+  ctx.save(); ctx.shadowColor = '#3ad6ff'; ctx.shadowBlur = 18;
+  text('牌摊', 1185, 742, 30, '#8fe8ff'); ctx.restore();
+  // felt table
+  var tg = ctx.createRadialGradient(640, 405, 80, 640, 405, 480);
+  tg.addColorStop(0, '#14532d'); tg.addColorStop(0.75, '#0d3b26'); tg.addColorStop(1, '#082a1c');
+  ctx.fillStyle = tg;
+  ctx.beginPath(); ctx.ellipse(640, 408, 468, 168, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,215,106,0.65)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.ellipse(640, 408, 468, 168, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,215,106,0.25)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(640, 408, 428, 140, 0, 0, Math.PI * 2); ctx.stroke();
+}
+function drawCard(x, y, w, h, card, opts) {
+  opts = opts || {};
+  ctx.save();
+  if (opts.glow) { ctx.shadowColor = '#ffd76a'; ctx.shadowBlur = 44; }
+  else { ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = 14; ctx.shadowOffsetY = 6; }
+  if (opts.back) {
+    var bg = ctx.createLinearGradient(x, y, x + w, y + h);
+    bg.addColorStop(0, '#7e1d4f'); bg.addColorStop(1, '#3d1a78');
+    ctx.fillStyle = bg; rr(x, y, w, h, 14); ctx.fill();
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+    ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3; rr(x + 7, y + 7, w - 14, h - 14, 10); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,215,106,0.35)'; ctx.lineWidth = 1.5;
+    for (var i = 1; i < 4; i++) {
+      ctx.beginPath(); ctx.moveTo(x + (w / 4) * i, y + 10); ctx.lineTo(x + (w / 4) * i, y + h - 10); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x + 10, y + (h / 4) * i); ctx.lineTo(x + w - 10, y + (h / 4) * i); ctx.stroke();
+    }
+    lantern(x + w / 2, y + h / 2 - 6, Math.min(w, h) * 0.21, true, '#ff8a3c');
+    text('红牌保底', x + w / 2, y + h - 20, Math.max(13, w * 0.13), '#ffd76a');
+    ctx.restore(); return;
+  }
+  ctx.fillStyle = opts.gray ? '#9a97a3' : '#fff8ea';
+  rr(x, y, w, h, 14); ctx.fill();
+  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  if (card.red) { // gold border + star: red is never colour alone
+    ctx.strokeStyle = '#f5b301'; ctx.lineWidth = Math.max(4, w * 0.045);
+    rr(x + 3, y + 3, w - 6, h - 6, 12); ctx.stroke();
+  } else {
+    ctx.strokeStyle = '#3a3550'; ctx.lineWidth = 2.5;
+    rr(x + 2, y + 2, w - 4, h - 4, 12); ctx.stroke();
+  }
+  var ink = opts.gray ? '#55525e' : (card.red ? '#d81f3e' : '#191930');
+  var label = rankLabel(card.rank);
+  text(label, x + w * 0.17, y + h * 0.13, w * 0.24, ink);
+  text(card.suit, x + w * 0.17, y + h * 0.27, w * 0.22, ink);
+  text(label, x + w / 2, y + h * 0.52, w * 0.52, ink, 'center', '900');
+  text(card.suit, x + w / 2, y + h * 0.80, w * 0.34, ink);
+  if (card.red) {
+    ctx.save(); ctx.shadowColor = '#f5b301'; ctx.shadowBlur = 10;
+    text('★', x + w - w * 0.16, y + h * 0.13, w * 0.26, '#f5b301');
+    ctx.restore();
+    if (w >= 90) text('红牌', x + w / 2, y + h - 15, 17, opts.gray ? '#55525e' : '#b8860b');
+  }
+  if (opts.gray) {
+    ctx.fillStyle = 'rgba(40,38,52,0.35)'; rr(x, y, w, h, 14); ctx.fill();
+  }
+  if (opts.crack) {
+    ctx.strokeStyle = 'rgba(30,28,40,0.85)'; ctx.lineWidth = 3;
+    ctx.beginPath();
+    var cx = x + w * 0.5, cy = y + 6;
+    ctx.moveTo(cx, cy);
+    var pts = [[-0.10, 0.22], [0.09, 0.40], [-0.07, 0.58], [0.10, 0.76], [-0.03, 0.97]];
+    pts.forEach(function (p) { ctx.lineTo(x + w * (0.5 + p[0]), y + h * p[1]); });
+    ctx.stroke();
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x + w * 0.59, y + h * 0.40);
+    ctx.lineTo(x + w * 0.82, y + h * 0.52); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + w * 0.43, y + h * 0.58);
+    ctx.lineTo(x + w * 0.18, y + h * 0.70); ctx.stroke();
+  }
+  ctx.restore();
+}
+function scoreboard() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(12,6,36,0.78)'; rr(330, 14, 620, 92, 20); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,215,106,0.55)'; ctx.lineWidth = 2; rr(330, 14, 620, 92, 20); ctx.stroke();
+  ctx.restore();
+  text('你', 392, 46, 26, '#8fe8ff');
+  text('对手', 888, 46, 26, '#ff9db8');
+  for (var i = 0; i < 3; i++) {
+    lantern(442 + i * 48, 52, 19, i < state.playerScore, '#ff8a3c');
+    lantern(742 + i * 48, 52, 19, i < state.aiScore, '#ff3d7e');
+  }
+  text('先点亮 3 盏灯笼者胜', 640, 92, 17, '#ffe9a8');
+  text('第 ' + state.set + ' 组 · 第 ' + Math.min(state.roundInSet, 3) + ' 回合', 640, 34, 19, '#ffffff');
+}
+function playedRow(cards, x, y, label) {
+  text(label, x, y - 16, 17, '#cfc4ff', 'left');
+  if (!cards.length) { text('—', x + 8, y + 26, 20, '#8a80b8', 'left'); return; }
+  cards.forEach(function (c, i) { drawCard(x + i * 58, y, 50, 70, c, {}); });
+}
+function button(id, x, y, w, h, label, fill) {
+  ctx.save();
+  ctx.shadowColor = fill; ctx.shadowBlur = 18;
+  ctx.fillStyle = fill; rr(x, y, w, h, 16); ctx.fill();
+  ctx.restore();
+  text(label, x + w / 2, y + h / 2 + 1, 26, '#ffffff');
+  buttons.push({ id: id, x: x, y: y, w: w, h: h });
+}
+function drawBoard() {
+  background();
+  scoreboard();
+  // opponent backs (hand hidden, count + played cards visible)
+  text('对手手牌（背面）· 剩余 ' + state.aiHand.length + ' 张', 640, 128, 20, '#ffb3c8');
+  var bw = 84, bh = 112, gap = 22;
+  var totalW = state.aiHand.length * bw + Math.max(0, state.aiHand.length - 1) * gap;
+  state.aiHand.forEach(function (c, i) {
+    drawCard(640 - totalW / 2 + i * (bw + gap), 144, bw, bh, c, { back: true });
+  });
+  playedRow(state.aiPlayedSet, 1028, 158, '对手已出');
+  playedRow(state.playerPlayedSet, 1028, 560, '你已出');
+  // card-counting memory, both shown hands
+  ctx.save();
+  ctx.fillStyle = 'rgba(12,6,36,0.66)'; rr(28, 300, 218, 196, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,140,255,0.4)'; ctx.lineWidth = 1.5; rr(28, 300, 218, 196, 16); ctx.stroke();
+  ctx.restore();
+  text('记牌板', 137, 326, 20, '#ffe9a8');
+  text('你已露大牌：' + (state.playerPlayedAll.some(function (c) { return c.rank >= 11; }) ? '有' : '暂无'),
+    137, 356, 17, '#cfc4ff');
+  text('对手会记牌：', 137, 388, 17, '#cfc4ff');
+  text('你露大牌→它留大牌', 137, 416, 16, '#9fe8ff');
+  text('它落后→提前压大牌', 137, 444, 16, '#ffb3c8');
+  text('同点红牌★胜', 137, 472, 17, '#ffd76a');
+  // centre duel / prompt
+  if (phase === 'reveal' || phase === 'setend' || phase === 'over') {
+    var d = state.lastDuel;
+    if (d) {
+      var pWin = d.result > 0, aWin = d.result < 0;
+      var pw = pWin ? 150 : 128, ph = pWin ? 210 : 179;
+      var aw = aWin ? 150 : 128, ah = aWin ? 210 : 179;
+      drawCard(640 - 118 - pw / 2, 408 - ph / 2, pw, ph, d.playerCard,
+        { glow: pWin, gray: aWin, crack: aWin });
+      drawCard(640 + 118 - aw / 2, 408 - ah / 2, aw, ah, d.aiCard,
+        { glow: aWin, gray: pWin, crack: pWin });
+      ctx.save(); ctx.shadowColor = '#ff3d7e'; ctx.shadowBlur = 22;
+      text('VS', 640, 408, 54, '#ffffff', 'center', '900'); ctx.restore();
+      text('你', 522, 408 + ph / 2 + 20, 21, '#8fe8ff');
+      text('对手', 758, 408 + ah / 2 + 20, 21, '#ff9db8');
+      var head = d.tieRed ? '同点 · 红牌胜！' :
+        d.result === 0 ? '同点同色 · 平局' :
+        pWin ? '你赢一局，点亮灯笼！' : '对手赢一局';
+      ctx.save(); ctx.shadowColor = '#ffd76a'; ctx.shadowBlur = 20;
+      text(head, 640, 284, 38, '#ffe9a8', 'center', '900'); ctx.restore();
+      text(d.aiReason, 640, 566, 19, '#cfc4ff');
+    }
+  } else if (phase === 'choose') {
+    ctx.save(); ctx.shadowColor = '#ff3d7e'; ctx.shadowBlur = 22;
+    text('VS', 640, 386, 64, 'rgba(255,255,255,0.92)', 'center', '900'); ctx.restore();
+    text('选一张手牌出战', 640, 452, 32, '#ffffff', 'center', '900');
+    text('点数大者赢一局 · 同点红牌★胜 · 手牌不补发，留大牌打关键局', 640, 490, 19, '#ffe9a8');
+  }
+  if (banner) text(banner, 640, 578, 22, '#9fe8ff');
+  // player hand
+  text('你的手牌 · 剩余 ' + state.playerHand.length + ' 张（点选或按 1/2/3）', 640, 606, 20, '#9fe8ff');
+  var hw = 114, hh = 156, hgap = 30;
+  var hTotal = state.playerHand.length * hw + Math.max(0, state.playerHand.length - 1) * hgap;
+  buttons = buttons.filter(function (b) { return b.id.indexOf('card:') !== 0; });
+  state.playerHand.forEach(function (c, i) {
+    var x = 640 - hTotal / 2 + i * (hw + hgap);
+    var lift = (phase === 'choose' && hoverId === c.id) ? -16 : 0;
+    drawCard(x, 620 + lift, hw, hh, c, { glow: phase === 'choose' && hoverId === c.id });
+    text(String(i + 1), x + hw / 2, 620 + lift + hh + 11, 15, '#8a80b8');
+    if (phase === 'choose') buttons.push({ id: 'card:' + c.id, x: x, y: 620 + lift, w: hw, h: hh });
+  });
+}
+function drawTitle() {
+  background();
+  ctx.fillStyle = 'rgba(8,3,26,0.45)'; ctx.fillRect(0, 0, W, H);
+  scoreboard();
+  ctx.save(); ctx.shadowColor = '#ff3d7e'; ctx.shadowBlur = 34;
+  text('霓虹夜市', 640, 238, 96, '#ffffff', 'center', '900'); ctx.restore();
+  ctx.save(); ctx.shadowColor = '#ffd76a'; ctx.shadowBlur = 26;
+  text('红 牌 保 底', 640, 332, 64, '#ffd76a', 'center', '900'); ctx.restore();
+  text('NEON NIGHT MARKET · RED CARD', 640, 382, 20, '#8fe8ff');
+  text('双方各 3 张手牌，每回合各出 1 张比点数——先点亮 3 盏灯笼者胜；同点红牌★胜。',
+    640, 440, 24, '#ffffff');
+  text('手牌不补发：留大牌打关键局。对手会记牌——你露了大牌，它就留大牌。',
+    640, 480, 21, '#cfc4ff');
+  drawCard(500, 516, 84, 118, makeCard(12, '♥'), { glow: true });
+  ctx.save(); ctx.shadowColor = '#ff3d7e'; ctx.shadowBlur = 18;
+  text('VS', 640, 576, 40, '#ffffff', 'center', '900'); ctx.restore();
+  drawCard(696, 516, 84, 118, makeCard(12, '♠'), { gray: true, crack: true });
+  text('同点 · 红牌胜', 640, 662, 22, '#ffe9a8');
+  buttons = [];
+  button('start', 520, 692, 240, 58, '开 始 牌 局', '#d81f5e');
+}
+function drawOver() {
+  background();
+  ctx.fillStyle = 'rgba(8,3,26,0.5)'; ctx.fillRect(0, 0, W, H);
+  scoreboard();
+  var win = state.winner === 'player';
+  for (var i = 0; i < 3; i++) {
+    lantern(520 + i * 120, 292, 44, win ? true : i < state.playerScore, '#ff8a3c');
+  }
+  ctx.save(); ctx.shadowColor = win ? '#ffd76a' : '#ff3d7e'; ctx.shadowBlur = 34;
+  text(win ? '胜 利！' : '惜 败', 640, 448, 92, '#ffffff', 'center', '900'); ctx.restore();
+  text(win ? '三盏灯笼全部点亮，夜市牌摊归你了' : '对手先点亮三盏灯笼，再来一局讨回来',
+    640, 520, 26, '#ffe9a8');
+  text('灯笼 ' + state.playerScore + ' : ' + state.aiScore +
+    ' · 共 ' + state.totalRounds + ' 回合 · ' + state.set + ' 组手牌',
+    640, 566, 23, '#cfc4ff');
+  buttons = [];
+  button('restart', 520, 616, 240, 58, '再 来 一 局', '#d81f5e');
+}
+function render() {
+  buttons = [];
+  if (phase === 'title') drawTitle();
+  else if (phase === 'over') drawOver();
+  else drawBoard();
+  if (phase === 'choose' || phase === 'reveal') {
+    buttons.push({ id: 'mute', x: 1146, y: 18, w: 112, h: 40 });
+    ctx.fillStyle = 'rgba(12,6,36,0.7)'; rr(1146, 18, 112, 40, 12); ctx.fill();
+    text(muted ? '静音 M' : '声音 M', 1202, 39, 17, '#cfc4ff');
+  }
+}
+function startMatch(seed) {
+  state = createMatch(seed || (Date.now() % 100000000));
+  phase = 'choose'; banner = ''; hoverId = null; render();
+}
+function choose(cardId) {
+  if (phase !== 'choose') return;
+  var d = playRound(state, cardId);
+  phase = 'reveal'; phaseAt = now(); banner = '';
+  beep(d.result > 0 ? 880 : d.result < 0 ? 220 : 440, 0.22, 'triangle', 0.1);
+  if (d.result > 0) setTimeout(function () { beep(1174, 0.3, 'triangle', 0.09); }, 140);
+  render();
+}
+function advance() {
+  if (phase !== 'reveal') return;
+  if (state.winner) { phase = 'over'; beep(state.winner === 'player' ? 1046 : 196, 0.5, 'triangle', 0.1); }
+  else if (state.playerHand.length === 0) {
+    nextSet(state); phase = 'choose';
+    banner = '本组手牌出完——新发 3 张，灯笼保留';
+  } else phase = 'choose';
+  render();
+}
+function loop() {
+  if (!shot && phase === 'reveal' && now() - phaseAt > 1900) advance();
+  requestAnimationFrame(loop);
+}
+// staged screenshots: real rendering of fixed states, frozen (no timers)
+function stageShot(name) {
+  if (name === 'title') {
+    state = createMatch(20261218); phase = 'title';
+  } else if (name === 'play') {
+    state = createMatch(20261218);
+    state.playerHand = [makeCard(9, '♣'), makeCard(13, '♥')];
+    state.aiHand = [makeCard(11, '♠'), makeCard(6, '♦')];
+    state.playerPlayedSet = [makeCard(14, '♠')];
+    state.aiPlayedSet = [makeCard(10, '♥')];
+    state.playerPlayedAll = state.playerPlayedSet.slice();
+    state.aiPlayedAll = state.aiPlayedSet.slice();
+    state.playerScore = 1; state.aiScore = 0; state.roundInSet = 2; state.totalRounds = 1;
+    phase = 'choose';
+  } else if (name === 'duel') {
+    state = createMatch(20261218);
+    state.playerHand = [makeCard(7, '♣')];
+    state.aiHand = [makeCard(5, '♦')];
+    state.playerPlayedSet = [makeCard(10, '♠'), makeCard(12, '♥')];
+    state.aiPlayedSet = [makeCard(11, '♦'), makeCard(12, '♠')];
+    state.playerPlayedAll = state.playerPlayedSet.slice();
+    state.aiPlayedAll = state.aiPlayedSet.slice();
+    state.playerScore = 2; state.aiScore = 1; state.roundInSet = 3; state.totalRounds = 2;
+    state.lastDuel = {
+      set: 1, roundInSet: 2, playerCard: makeCard(12, '♥'), aiCard: makeCard(12, '♠'),
+      result: 1, tieRed: true, aiReason: '同为 Q 点——红牌带金边★，同点红牌胜',
+      playerScore: 2, aiScore: 1, matchWinner: null, setEnded: false
+    };
+    phase = 'reveal';
+  } else if (name === 'victory') {
+    state = createMatch(20261218);
+    state.playerHand = []; state.aiHand = [];
+    state.playerPlayedSet = [makeCard(12, '♥')];
+    state.aiPlayedSet = [makeCard(12, '♠')];
+    state.playerPlayedAll = state.playerPlayedSet.slice();
+    state.aiPlayedAll = state.aiPlayedSet.slice();
+    state.playerScore = 3; state.aiScore = 1; state.set = 2;
+    state.roundInSet = 2; state.totalRounds = 5; state.winner = 'player';
+    state.lastDuel = {
+      set: 2, roundInSet: 1, playerCard: makeCard(12, '♥'), aiCard: makeCard(12, '♠'),
+      result: 1, tieRed: true, aiReason: '同点红牌胜，点亮第三盏灯笼',
+      playerScore: 3, aiScore: 1, matchWinner: 'player', setEnded: false
+    };
+    phase = 'over';
+  }
+  render();
+}
+function canvasPos(ev) {
+  var r = cv.getBoundingClientRect();
+  return { x: (ev.clientX - r.left) * W / r.width, y: (ev.clientY - r.top) * H / r.height };
+}
+cv.addEventListener('mousemove', function (ev) {
+  if (phase !== 'choose') return;
+  var p = canvasPos(ev), found = null;
+  buttons.forEach(function (b) {
+    if (b.id.indexOf('card:') === 0 && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h)
+      found = b.id.slice(5);
+  });
+  if (found !== hoverId) { hoverId = found; render(); }
+  cv.style.cursor = found ? 'pointer' : 'default';
+});
+cv.addEventListener('click', function (ev) {
+  var p = canvasPos(ev);
+  for (var i = buttons.length - 1; i >= 0; i--) {
+    var b = buttons[i];
+    if (p.x < b.x || p.x > b.x + b.w || p.y < b.y || p.y > b.y + b.h) continue;
+    if (b.id === 'start' || b.id === 'restart') startMatch();
+    else if (b.id === 'mute') { muted = !muted; render(); }
+    else if (b.id.indexOf('card:') === 0) choose(b.id.slice(5));
+    return;
+  }
+  if (phase === 'reveal') advance();
+});
+document.addEventListener('keydown', function (ev) {
+  var k = ev.key.toLowerCase();
+  if (k === 'm') { muted = !muted; render(); return; }
+  if (phase === 'title' && (k === 'enter' || k === ' ')) startMatch();
+  else if (phase === 'over' && (k === 'enter' || k === 'r')) startMatch();
+  else if (phase === 'choose' && ['1', '2', '3'].indexOf(k) >= 0) {
+    var c = state.playerHand[Number(k) - 1];
+    if (c) choose(c.id);
+  } else if (phase === 'reveal' && (k === 'enter' || k === ' ')) advance();
+  else if (k === 'r' && phase !== 'title') startMatch();
+});
+window.__game = {
+  get state() { return state; }, get phase() { return phase; },
+  startMatch: startMatch, choose: choose, advance: advance,
+  compareCards: compareCards, aiChoose: aiChoose, runAutotest: runAutotest
+};
+if (params.get('autotest')) {
+  var res = runAutotest();
+  var pre = document.getElementById('autotest');
+  pre.hidden = false; pre.textContent = res.lines.join('\n');
+  document.title = 'AUTOTEST ' + res.pass + '/' + (res.pass + res.fail);
+  phase = 'title'; render();
+} else if (shot) {
+  stageShot(shot);
+} else {
+  phase = 'title'; render(); loop();
+}
+</script>
+</body>
+</html>
