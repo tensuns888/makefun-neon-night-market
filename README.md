@@ -2,6 +2,7 @@
 
 [![make.fun](https://make.fun/badge/best-card-game-20261218-0000.svg)](https://make.fun/bounty/best-card-game-20261218-0000)
 
+
 A neon night-market card duel under strings of lanterns. You and the stall
 keeper each hold **3 cards**. Every round you both throw one card into the
 middle — higher rank wins the round and lights a lantern. **First to light
@@ -66,3 +67,5 @@ same autotest plus offline-reference and screenshot-spec checks in Node.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+[![rank](https://make.fun/badge/best-card-game-20261218-0000/tensuns888/makefun-neon-night-market/rank.svg)](https://make.fun/bounty/best-card-game-20261218-0000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-card-game-20261218-0000)
+[![reward](https://make.fun/badge/best-card-game-20261218-0000/tensuns888/makefun-neon-night-market/reward.svg)](https://make.fun/bounty/best-card-game-20261218-0000?utm_source=github&utm_medium=readme&utm_campaign=best-card-game-20261218-0000)
